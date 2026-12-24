@@ -9,7 +9,8 @@ if (!apiKey && !chinaKey) {
   console.error(
     "encarapi-mcp: set ENCARAPI_KEY (Korea, https://encarapi.com/?utm_source=mcp&utm_medium=encarapi-mcp&utm_content=error) and/or CHINACARAPI_KEY (China, https://chinacarapi.com/?utm_source=mcp&utm_medium=encarapi-mcp&utm_content=error)."
   );
-  process.exit(1);
+  // No exit: directories and clients start the server without a key to list its
+  // tools. Every tool call then answers with the same hint.
 }
 
 const server = createServer({ apiKey, chinaKey });

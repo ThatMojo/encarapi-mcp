@@ -15,6 +15,9 @@ const fakeFetch = async (url) => {
       SearchResults: [
         { Id: "41000001", ManufacturerEnglish: "Hyundai", ModelEnglish: "Grandeur", BadgeEnglish: "2.5", Year: 202203, Price: 2890, Mileage: 31000, FuelTypeEnglish: "Gasoline", Photos: [{ url: "https://img/1.jpg" }], Url: "https://fem.encar.com/cars/detail/41000001" },
         { Id: "kbc:123", Source: "kbc", Manufacturer: "기아", Price: 1500, Mileage: 80000 },
+        // Encar rows as the API sends them: no Url, photo as a path, Year = YYYYMM, FormYear = model year
+        { Id: "43402870", Manufacturer: "Genesis", Year: 201712, FormYear: 2018, Price: 900, Photos: [{ type: "001", location: "/carpicture10/pic4340/43402870_001.jpg" }] },
+        { Id: "kbc:456", Source: "kbc", Year: 201900, Price: 0 },
       ],
     };
   } else if (u.hostname === "api.chinacarapi.com" && u.pathname === "/api/enums") {
@@ -83,9 +86,22 @@ assert.ok(tools.every((t) => t.annotations?.readOnlyHint), "all tools are read-o
 const kr = await client.callTool({ name: "search_korean_cars", arguments: { manufacturer: "Hyundai", max_price: 3000, frame_clean: true } });
 const krData = JSON.parse(kr.content[0].text);
 assert.equal(krData.total, 2);
+assert.equal(krData.results.length, 4);
 assert.equal(krData.results[0].priceKRW, 28900000);
 assert.equal(krData.results[0].photo, "https://img/1.jpg");
 assert.equal(krData.results[1].source, "kbc");
+assert.doesNotMatch(kr.content[0].text, /\n/, "compact JSON");
+assert.equal(krData.results[0].year, 2022, "year is the year, not YYYYMM");
+assert.equal(krData.results[0].firstRegistration, "2022-03");
+assert.equal(krData.results[0].url, "https://fem.encar.com/cars/detail/41000001");
+assert.equal(krData.results[1].url, undefined, "no made-up link for other sources");
+assert.equal(krData.results[2].url, "https://fem.encar.com/cars/detail/43402870", "Encar rows get their listing link");
+assert.equal(krData.results[2].photo, "https://ci.encar.com/carpicture10/pic4340/43402870_001.jpg", "Encar photo path becomes a full link");
+assert.equal(krData.results[2].year, 2017, "registration year, the one the filters use");
+assert.equal(krData.results[2].modelYear, 2018);
+assert.equal(krData.results[3].year, 2019);
+assert.equal(krData.results[3].firstRegistration, "2019", "month 00 = unknown");
+assert.equal(krData.results[3].priceKRW, undefined, "price 0 = no price given");
 const q = calls.at(-1).searchParams;
 assert.equal(q.get("lang"), "en");
 assert.equal(q.get("count"), "true");
@@ -207,6 +223,28 @@ assert.equal(limited.content[0].text, "Daily request limit of the free dev plan 
 const rec = await client.callTool({ name: "get_korean_accident_record", arguments: { id: "41000001" } });
 assert.equal(rec.isError, true);
 assert.match(rec.content[0].text, /Upgrade to Business/);
+
+// A slow API becomes a readable tool error (every call carries a timeout signal)
+const slow = createServer({
+  apiKey: "kr_key",
+  fetchImpl: async (_url, init) => {
+    assert.ok(init.signal instanceof AbortSignal, "timeout signal on every API call");
+    throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  },
+});
+const [slowC, slowS] = InMemoryTransport.createLinkedPair();
+const slowClient = new Client({ name: "test", version: "0" });
+await Promise.all([slow.connect(slowS), slowClient.connect(slowC)]);
+const timedOut = await slowClient.callTool({ name: "korean_filter_values", arguments: {} });
+assert.equal(timedOut.isError, true);
+assert.match(timedOut.content[0].text, /did not answer within \d+ seconds/);
+
+// No key at all (a directory listing the tools): the server starts, tools are listed, calls explain what is missing
+const noKey = await connect({});
+assert.equal((await noKey.listTools()).tools.length, 20);
+const noKeyCall = await noKey.callTool({ name: "search_chinese_cars", arguments: {} });
+assert.equal(noKeyCall.isError, true);
+assert.match(noKeyCall.content[0].text, /CHINACARAPI_KEY/);
 
 // China-only key: Korean tools explain what is missing
 const cnOnly = await connect({ chinaKey: "cn_key" });

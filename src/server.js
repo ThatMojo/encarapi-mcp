@@ -4,12 +4,20 @@ import encarapi from "encarapi";
 
 const { KoreaClient, ChinaClient } = encarapi;
 
-export const VERSION = "1.10.1";
+export const VERSION = "1.10.2";
 const MAX_TEXT = 40000;
+// Upper bound for one API call. MCP clients give up on a tool call after 60 s or
+// less, so a slow upstream must become a readable tool error before that.
+const API_TIMEOUT_MS = Number(process.env.ENCARAPI_MCP_TIMEOUT_MS) || 50000;
+const ENCAR_IMAGE_HOST = "https://ci.encar.com";
+const ENCAR_LISTING_URL = "https://fem.encar.com/cars/detail/";
 
 const asText = (data) => {
-  let text = typeof data === "string" ? data : JSON.stringify(data, null, 1);
-  if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + "\n... (truncated)";
+  // Compact JSON: indentation costs context and brings large records closer to the limit.
+  let text = typeof data === "string" ? data : JSON.stringify(data);
+  if (text.length > MAX_TEXT) {
+    text = text.slice(0, MAX_TEXT) + `\n... (truncated: ${text.length} characters in total, the JSON above is cut off and incomplete)`;
+  }
   return { content: [{ type: "text", text }] };
 };
 
@@ -17,6 +25,9 @@ const asText = (data) => {
 // that text as is, since it says what the plan covers and how to get more.
 const asError = (e) => {
   let text = String(e?.message || e);
+  if (e?.name === "TimeoutError" || e?.name === "AbortError") {
+    text = `The API did not answer within ${Math.round(API_TIMEOUT_MS / 1000)} seconds. Try again in a moment, or narrow the request (a single source is faster than 'all').`;
+  }
   if (e?.status === 403 || e?.status === 429) {
     try {
       const body = JSON.parse(e.body);
@@ -29,8 +40,29 @@ const asError = (e) => {
 const firstPhoto = (photos) => {
   const p = Array.isArray(photos) ? photos[0] : null;
   if (!p) return undefined;
-  return typeof p === "string" ? p : p.url || p.location || p.Url || undefined;
+  const src = typeof p === "string" ? p : p.url || p.location || p.Url || undefined;
+  // Encar photos come as a path on Encar's image host.
+  return typeof src === "string" && src.startsWith("/") ? ENCAR_IMAGE_HOST + src : src;
 };
+
+// Year is YYYYMM (first registration; month 00 = unknown), FormYear the model year.
+// min_year / max_year and the year sorts work on the registration year, so "year"
+// is that one and the model year goes into its own field.
+const yearOf = (c) => {
+  const ym = Number(c.Year);
+  return (ym >= 100000 ? Math.floor(ym / 100) : ym) || Number(c.FormYear) || undefined;
+};
+const modelYearOf = (c) => Number(c.FormYear) || undefined;
+const firstRegistrationOf = (c) => {
+  const ym = Number(c.Year);
+  if (!(ym >= 100000)) return undefined;
+  const month = ym % 100;
+  const year = Math.floor(ym / 100);
+  return month >= 1 && month <= 12 ? `${year}-${String(month).padStart(2, "0")}` : String(year);
+};
+// A price of 0 means "no price given", not a free car.
+const priceKrwOf = (c) => (typeof c.Price === "number" && c.Price > 0 ? c.Price * 10000 : undefined);
+const isEncarId = (id) => /^\d+$/.test(String(id ?? ""));
 
 // Compact, English-first view of a Korean catalog item for LLM context. With
 // lang "ru" / "de" the API puts the Russian / German values into the main
@@ -43,8 +75,10 @@ const koreaItem = (c, lang = "en") => {
     make: c.ManufacturerEnglish || c.Manufacturer,
     model: pick(c.ModelEnglish, c.Model),
     trim: pick(c.BadgeEnglish, c.Badge),
-    year: c.Year,
-    priceKRW: typeof c.Price === "number" ? c.Price * 10000 : undefined,
+    year: yearOf(c),
+    modelYear: modelYearOf(c),
+    firstRegistration: firstRegistrationOf(c),
+    priceKRW: priceKrwOf(c),
     mileageKm: c.Mileage,
     fuel: pick(c.FuelTypeEnglish, c.FuelType),
     transmission: c.Transmission,
@@ -54,7 +88,7 @@ const koreaItem = (c, lang = "en") => {
     region: c.Region || undefined,
     city: c.City || undefined,
     duplicateOf: c.IsDuplicate ? c.DuplicateOf : undefined,
-    url: c.Url,
+    url: c.Url || (isEncarId(c.Id) ? ENCAR_LISTING_URL + c.Id : undefined),
     photo: firstPhoto(c.Photos),
   };
 };
@@ -101,7 +135,12 @@ const chinaSource = z
 function withUserAgent(fetchImpl, transport) {
   const base = fetchImpl || globalThis.fetch;
   const ua = `encarapi-mcp/${VERSION} (${transport})`;
-  return (url, init = {}) => base(url, { ...init, headers: { ...(init.headers || {}), "User-Agent": ua } });
+  return (url, init = {}) =>
+    base(url, {
+      ...init,
+      signal: init.signal || AbortSignal.timeout(API_TIMEOUT_MS),
+      headers: { ...(init.headers || {}), "User-Agent": ua },
+    });
 }
 
 const SERVER_INFO = {
@@ -163,7 +202,9 @@ export function createServer({ apiKey, chinaKey, fetchImpl, transport = "stdio",
         description:
           "Search live used car listings in South Korea. Default source is Encar; 'kbc' = KB Chachacha, " +
           "'kcar' = K Car, 'all' = all three deduplicated (plan-dependent). Prices are filtered in 10,000 KRW " +
-          "units (e.g. max_price 3000 = 30,000,000 KRW). Returns the total count and compact listings.",
+          "units (e.g. max_price 3000 = 30,000,000 KRW). Returns the total count and compact listings " +
+          "(year = year of first registration, which min_year, max_year and the year sorts use; modelYear can be one higher; " +
+          "firstRegistration = YYYY-MM; priceKRW in full KRW, no priceKRW = price on request).",
         inputSchema: {
           source: z.enum(["encar", "kbc", "kcar", "all"]).optional().describe("Marketplace; default encar"),
           manufacturer: z.string().optional().describe("Brand in English, e.g. Hyundai, Kia, Genesis, BMW. Comma = OR"),
@@ -233,7 +274,7 @@ export function createServer({ apiKey, chinaKey, fetchImpl, transport = "stdio",
           results: (res.SearchResults || []).map((c) => ({
             id: c.Id, make: c.Manufacturer, model: c.Model, trim: c.Badge, bodyType: c.FormEnglish || c.Form,
             bodyDetail: c.FormDetail, payloadTons: c.CapacityTons ?? undefined, use: c.UseEnglish || c.Use,
-            year: c.Year, priceKRW: typeof c.Price === "number" ? c.Price * 10000 : undefined, mileageKm: c.Mileage,
+            year: yearOf(c), modelYear: modelYearOf(c), firstRegistration: firstRegistrationOf(c), priceKRW: priceKrwOf(c), mileageKm: c.Mileage,
             fuel: c.FuelTypeEnglish || c.FuelType, transmission: c.TransmissionEnglish || c.Transmission,
             region: c.Region || undefined, url: c.Url, photo: firstPhoto(c.Photos),
           })),
@@ -528,7 +569,8 @@ export function createServer({ apiKey, chinaKey, fetchImpl, transport = "stdio",
         title: "Chinese filter values",
         description:
           "Valid values for the Chinese search filters, with listing counts: makes, fuels, cities, sources, sorts. " +
-          "City filters need the exact 'value' of a city entry. Pass list to get one list only.",
+          "City filters need the exact 'value' of a city entry. Pass list to get one list only: the full set is large " +
+          "(300+ makes, 300 cities), so ask for the list you need.",
         inputSchema: { list: z.enum(["makes", "fuels", "cities", "sources", "sorts"]).optional() },
         annotations: readOnly,
       },
